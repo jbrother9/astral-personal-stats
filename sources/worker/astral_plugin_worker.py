@@ -7,6 +7,7 @@ import astral_replay as replay
 import astral_overlay_data as overlay
 import astral_card_stats as cards
 import astral_collection_status as collection_status
+import astral_replay_view as replay_view
 from astral_worker_lifetime import ParentLifetime
 
 SCHEMA=1
@@ -26,6 +27,45 @@ def init(store):
  replay_id TEXT NOT NULL,owner_id INTEGER NOT NULL,room_id INTEGER NOT NULL,start_time INTEGER NOT NULL,
  reason TEXT NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_try REAL NOT NULL DEFAULT 0,error TEXT,
  PRIMARY KEY(replay_id,owner_id))''');store.db.execute('CREATE TABLE IF NOT EXISTS plugin_land_layout_revisions(owner_id INTEGER NOT NULL,map_id INTEGER NOT NULL,signature TEXT NOT NULL,PRIMARY KEY(owner_id,map_id))');store.db.commit()
+ store.db.execute('CREATE TABLE IF NOT EXISTS plugin_reanalysis_downloads(replay_id TEXT NOT NULL,owner_id INTEGER NOT NULL,target TEXT NOT NULL,PRIMARY KEY(replay_id,owner_id))');store.db.commit()
+
+
+def stale_matches(store,owner,include_failed=False):
+ return store.db.execute('''SELECT m.replay_id FROM personal_matches m
+ LEFT JOIN personal_card_stats c ON c.replay_id=m.replay_id AND c.owner_id=m.owner_id
+ WHERE m.owner_id=? AND (c.version IS NULL OR c.version<? OR m.analysis_version<?
+ OR NOT EXISTS (SELECT 1 FROM personal_appearances a WHERE a.replay_id=m.replay_id AND a.owner_id=m.owner_id)
+ OR NOT EXISTS (SELECT 1 FROM personal_match_insights i WHERE i.replay_id=m.replay_id AND i.owner_id=m.owner_id AND i.version>=?)
+ OR NOT EXISTS (SELECT 1 FROM personal_replay_views v WHERE v.replay_id=m.replay_id AND v.owner_id=m.owner_id AND v.version>=?))
+ AND NOT EXISTS (SELECT 1 FROM plugin_requests q WHERE q.replay_id=m.replay_id AND q.owner_id=m.owner_id
+ AND (q.status='excluded' OR (q.status='failed' AND ?=0)))
+ ORDER BY m.finished_at DESC''',
+ (owner,cards.VERSION,personal.VERSION,personal.INSIGHTS_VERSION,replay_view.VERSION,int(include_failed))).fetchall()
+
+def queue_missing_reanalysis(store,state):
+ if not state or state.get('owner_verified') is not True:return 0
+ owner=state.get('owner_id')
+ if type(owner) is not int or owner<=0:return 0
+ target=f'{personal.VERSION}:{cards.VERSION}:{personal.INSIGHTS_VERSION}:{replay_view.VERSION}'
+ rows=stale_matches(store,owner,include_failed=True)
+ queued=0
+ with store.db:
+  for (rid,) in rows:
+   if not replay.valid_id(rid) or (store.root/'replays'/rid).is_file():continue
+   start,room=divmod(int(rid),1000000)
+   if not 1000000000<=start<=4102444800 or not 0<room<1000000:continue
+   old=store.db.execute('SELECT status FROM plugin_requests WHERE replay_id=? AND owner_id=?',(rid,owner)).fetchone()
+   if old and old[0]=='excluded':continue
+   marker=store.db.execute('SELECT target FROM plugin_reanalysis_downloads WHERE replay_id=? AND owner_id=?',(rid,owner)).fetchone()
+   if old and old[0]=='failed' and marker and marker[0]==target:continue
+   if old and old[0]=='pending' and marker and marker[0]==target:continue
+   # Preserve the current backoff/attempt count; do not reset retries every loop.
+   if not old:
+    store.db.execute("INSERT INTO plugin_requests(replay_id,owner_id,room_id,start_time,reason,status) VALUES (?,?,?,?,'history','pending')",(rid,owner,room,start));queued+=1
+   elif old[0]!='pending':
+    store.db.execute("UPDATE plugin_requests SET status='pending',attempts=0,next_try=0,error=NULL WHERE replay_id=? AND owner_id=?",(rid,owner));queued+=1
+   store.db.execute('INSERT OR REPLACE INTO plugin_reanalysis_downloads VALUES (?,?,?)',(rid,owner,target))
+ return queued
 
 def accept(store,obj):
  obj=request_value(obj);rid,owner=obj['replay_id'],obj['owner_id']
@@ -57,13 +97,13 @@ def notify_data_changed(store,owner):
  tmp.write_text(json.dumps({'schema':1,'owner_id':owner,'revision':time.time_ns()}),encoding='utf8');tmp.replace(target)
 
 
-def process_one(store,downloader=None,status=None):
- row=store.db.execute("SELECT replay_id,owner_id,room_id,start_time,attempts FROM plugin_requests WHERE status='pending' AND next_try<=? ORDER BY start_time LIMIT 1",(time.time(),)).fetchone()
+def process_one(store,downloader=None,status=None,priority=None):
+ row=store.db.execute("SELECT replay_id,owner_id,room_id,start_time,attempts FROM plugin_requests WHERE status='pending' AND next_try<=? ORDER BY CASE WHEN replay_id=? AND owner_id=? THEN 0 WHEN reason!='history' THEN 1 ELSE 2 END,start_time DESC LIMIT 1",(time.time(),priority[1] if priority else '',priority[0] if priority else 0)).fetchone()
  if row is None:return False
  rid,owner,room,start,attempts=row;stage='cache_check';started=time.perf_counter()
  try:
   exists=store.db.execute('SELECT analysis_version FROM personal_matches WHERE replay_id=? AND owner_id=?',(rid,owner)).fetchone()
-  if exists and exists[0]>=personal.VERSION and cards.has_index(store.db,rid,owner) and personal.appearances(store.db,rid,owner) and personal.has_insights(store.db,rid,owner):
+  if exists and exists[0]>=personal.VERSION and cards.has_index(store.db,rid,owner) and personal.appearances(store.db,rid,owner) and personal.has_insights(store.db,rid,owner) and replay_view.has_current(store.db,rid,owner):
    with store.db:store.db.execute("UPDATE plugin_requests SET status='complete',error=NULL WHERE replay_id=? AND owner_id=?",(rid,owner))
    return True
   if status:status('analyzing',rid,owner)
@@ -120,12 +160,13 @@ def refresh_land_layouts(store,state):
 
 def backfill_card_cache(store,state,status=None,batch=None):
  if not state or state.get('owner_verified') is not True:return False
- owner=state.get('owner_id');rows=store.db.execute('SELECT m.replay_id FROM personal_matches m LEFT JOIN personal_card_stats c ON c.replay_id=m.replay_id AND c.owner_id=m.owner_id WHERE m.owner_id=? AND (c.version IS NULL OR c.version<? OR m.analysis_version<? OR NOT EXISTS (SELECT 1 FROM personal_appearances a WHERE a.replay_id=m.replay_id AND a.owner_id=m.owner_id) OR NOT EXISTS (SELECT 1 FROM personal_match_insights i WHERE i.replay_id=m.replay_id AND i.owner_id=m.owner_id AND i.version>=?)) ORDER BY m.finished_at DESC',(owner,cards.VERSION,personal.VERSION,personal.INSIGHTS_VERSION)).fetchall()
+ owner=state.get('owner_id');rows=stale_matches(store,owner)
  available={rid for (rid,) in rows if replay.valid_id(rid) and (store.root/'replays'/rid).is_file()}
  if batch is not None:
   if batch.get('owner')!=owner or not available or not (available & batch.get('remaining',set())):
    batch.clear();batch.update(owner=owner,done=0)
   batch['remaining']=available
+  batch['total']=batch['done']+len(available)
  for (rid,) in rows:
   file=store.root/'replays'/rid
   if rid not in available:continue
@@ -142,6 +183,21 @@ def backfill_card_cache(store,state,status=None,batch=None):
   return True
  return False
 
+def collection_progress(store,state,tracker):
+ """One launch-scoped progress batch for downloads and local reanalysis."""
+ if not state or state.get('owner_verified') is not True:return None
+ owner=state.get('owner_id')
+ if type(owner) is not int or owner<=0:return None
+ pending={rid for (rid,) in store.db.execute("SELECT replay_id FROM plugin_requests WHERE owner_id=? AND status='pending'",(owner,))}
+ rows=stale_matches(store,owner)
+ remaining=pending|{rid for (rid,) in rows if (store.root/'replays'/rid).is_file()}
+ if tracker.get('owner')!=owner:tracker.clear();tracker.update(owner=owner,items=set())
+ if not remaining:
+  tracker['items']=set();return None
+ tracker['items'].update(remaining)
+ return len(tracker['items']-remaining),len(tracker['items'])
+
+
 def heartbeat(store):
  try:
   state=json.loads((store.root/'plugin-state.json').read_text(encoding='utf-8-sig'))
@@ -154,33 +210,120 @@ def heartbeat(store):
   return state
  except (OSError,ValueError):return None
 
-def publish_ui_if_requested(store,state,last_signature,status=None):
+def requested_replay(store,state):
+ if not state or state.get('owner_verified') is not True:return None
+ try:
+  path=store.root/'plugin-ui-request.json'
+  if path.stat().st_size>4096:return None
+  q=json.loads(path.read_text(encoding='utf-8-sig'));owner=state['owner_id'];rid=q.get('detail_replay')
+  if q.get('owner_id')!=owner or q.get('visible') is not True or q.get('replay_request') is not True or not replay.valid_id(rid) or not 0<=time.time()-q.get('updated_at',0)<=60:return None
+  if not store.db.execute('SELECT 1 FROM personal_matches WHERE replay_id=? AND owner_id=?',(rid,owner)).fetchone():return None
+  return owner,rid
+ except (OSError,ValueError,TypeError):return None
+
+def prioritize_replay(store,state):
+ priority=requested_replay(store,state)
+ if not priority:return None
+ owner,rid=priority
+ if personal.has_insights(store.db,rid,owner) and replay_view.has_current(store.db,rid,owner):return priority
+ old=store.db.execute('SELECT status FROM plugin_requests WHERE replay_id=? AND owner_id=?',(rid,owner)).fetchone()
+ if old and old[0] in ('failed','excluded'):return None
+ start,room=divmod(int(rid),1000000)
+ with store.db:
+  if not old:store.db.execute("INSERT INTO plugin_requests(replay_id,owner_id,room_id,start_time,reason,status) VALUES (?,?,?,?,'history','pending')",(rid,owner,room,start))
+  elif old[0]!='pending':store.db.execute("UPDATE plugin_requests SET status='pending',attempts=0,next_try=0,error=NULL WHERE replay_id=? AND owner_id=?",(rid,owner))
+ return priority
+
+
+def publish_ui_if_requested(store,state,last_signature,status=None,analysis_active=False):
+ # Completed match reads and existing presentation caches do not need the
+ # global aggregation pass, even while the remaining matches are analyzed.
  try:
   info=(store.root/'plugin-ui-request.json').stat();signature=(info.st_mtime_ns,info.st_size)
-  if signature!=last_signature and overlay.publish(store,state,before_snapshot=(lambda:status('snapshot')) if status else None):return signature
+  if signature!=last_signature:
+   # Login/state readiness is transient: only acknowledge an actual response.
+   if not state or state.get('owner_verified') is not True:return last_signature
+   failed=getattr(store,'_ui_failed_request',None)
+   if failed and failed[0]==signature and time.monotonic()<failed[1]:return last_signature
+   if overlay.publish(store,state,before_snapshot=(lambda:status('snapshot')) if status else None,**({'defer_aggregation':True} if analysis_active else {})):
+    store._ui_failed_request=None;return signature
+   store._ui_failed_request=(signature,time.monotonic()+3)
  except OSError:pass
  return last_signature
 
+
+def warm_until_request(store,state,last_signature,report,stop_event=None):
+ # Do not run foreground queries recursively on an open aggregation cursor.
+ # Unwind first; already extracted match facts are retained for the next pass.
+ def checkpoint():
+  if stop_event is not None and stop_event.is_set():raise overlay.UiRequestWaiting
+  try:info=(store.root/'plugin-ui-request.json').stat()
+  except OSError:return
+  signature=(info.st_mtime_ns,info.st_size)
+  failed=getattr(store,'_ui_failed_request',None)
+  if signature!=last_signature and not (failed and failed[0]==signature and time.monotonic()<failed[1]):
+   raise overlay.UiRequestWaiting
+ try:
+  checkpoint()
+  # Finish cheap remaining tabs together rather than sleeping a second
+  # between them. Yield back to collection after a long tab.
+  deadline=time.monotonic()+0.75
+  for _ in range(5):
+   if not overlay.warm_ui_cache(store,state,status=report,checkpoint=checkpoint):break
+   if time.monotonic()>=deadline:break
+   checkpoint()
+ except overlay.UiRequestWaiting:
+  if stop_event is None or not stop_event.is_set():
+   return publish_ui_if_requested(store,state,last_signature,status=report)
+ return last_signature
+
+def wait_for_ui(store,state,last_signature,stop_event,report,active):
+ # Keep the one-second maintenance delay. Only check the UI request file
+ # halfway through it, and count response generation against the same delay.
+ def wait(seconds):
+  if stop_event is not None:return stop_event.wait(seconds)
+  time.sleep(seconds)
+  return False
+ if not state or not state.get('owner_verified') or getattr(store,'_ui_visible_owner',None)!=state.get('owner_id'):
+  wait(1)
+  return last_signature
+ deadline=time.monotonic()+1
+ if wait(0.5):return last_signature
+ last_signature=publish_ui_if_requested(store,state,last_signature,status=report,analysis_active=active)
+ remaining=deadline-time.monotonic()
+ if remaining>0:wait(remaining)
+ return last_signature
 
 def run(data_dir,once=False,idle_seconds=180,stop_event=None,parent_pid=None):
  store=collector.Store(data_dir);init(store)
  try:
   with collector.WatchLock(store.root/'plugin-worker.lock'):
    collector.say('Plugin worker started. No packet capture.');last_seen=time.monotonic();last_cleanup=0;last_ui_signature=None
-   batch={}
+   batch={};progress_batch={}
    while True:
     if stop_event is not None and stop_event.is_set():collector.say('Game process ended; pending requests retained for next launch.');break
     state=heartbeat(store)
     if state:last_seen=time.monotonic()
     def report(phase=None,rid=None,job_owner=None,progress=None):
+     # Keep progress visible through downloading, analysis and retry waits.
+     # Snapshot aggregation is a separate phase and never shows this hint/bar.
+     progress=collection_progress(store,state,progress_batch) if phase!='snapshot' else None
      try:return collection_status.publish(store,state,phase,rid,job_owner,progress)
      except (OSError,sqlite3.Error):return False
-    consume_inbox(store);collection_status.consume_retry(store,state);refresh_land_layouts(store,state);report();active=process_one(store,status=report)
+    consume_inbox(store);collection_status.consume_retry(store,state);refresh_land_layouts(store,state);queue_missing_reanalysis(store,state);priority=prioritize_replay(store,state);report()
+    # Answer prepared views before starting the next synchronous download or
+    # analysis. At most the currently running match can delay a new request.
+    if store.db.execute("SELECT 1 FROM plugin_requests WHERE status='pending' AND next_try<=? LIMIT 1",(time.time(),)).fetchone():
+     last_ui_signature=publish_ui_if_requested(store,state,last_ui_signature,status=report,analysis_active=True)
+    active=process_one(store,status=report,priority=priority)
     if not active:
      try:active=backfill_card_cache(store,state,status=report,batch=batch)
      except (OSError,ValueError,IndexError,struct.error):collector.say('Card cache backfill skipped an unreadable replay.')
     if active:last_seen=time.monotonic()
-    last_ui_signature=publish_ui_if_requested(store,state,last_ui_signature,status=report)
+    last_ui_signature=publish_ui_if_requested(store,state,last_ui_signature,status=report,analysis_active=active)
+    if not active:
+     try:last_ui_signature=warm_until_request(store,state,last_ui_signature,report,stop_event)
+     except (OSError,sqlite3.Error):pass
     report()
     if time.monotonic()-last_cleanup>60:
      prefs=personal.settings()
@@ -190,8 +333,7 @@ def run(data_dir,once=False,idle_seconds=180,stop_event=None,parent_pid=None):
     if once:break
     pending=store.db.execute("SELECT COUNT(*) FROM plugin_requests WHERE status='pending'").fetchone()[0]
     if not pending and time.monotonic()-last_seen>idle_seconds:collector.say('Game heartbeat ended; worker exiting.');break
-    if stop_event is None:time.sleep(1)
-    else:stop_event.wait(1)
+    last_ui_signature=wait_for_ui(store,state,last_ui_signature,stop_event,report,active)
  except RuntimeError as error:
   if 'already running' not in str(error):raise
  finally:store.close()

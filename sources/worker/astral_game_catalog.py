@@ -3,7 +3,7 @@ import json,pathlib,time,sqlite3
 import astral_paths as paths
 ROOT=pathlib.Path(__file__).resolve().parent
 CATEGORIES=('cards','characters','monsters','maps','chips','modes')
-OPTIONAL_CATEGORIES=('difficulties','buffs','skills','lands','events','buildings')
+OPTIONAL_CATEGORIES=('difficulties','buffs','skills','lands','events','map_events','buildings','missions','achievements')
 _cache={};_reported=set()
 
 def data_root(db=None):
@@ -32,7 +32,19 @@ def load(db=None):
    for row in rows:
     id=row.get('id');key=row.get('name_key');name=row.get('name');rarity=row.get('rarity',0);portrait=row.get('portrait_group',0)
     if type(id) is not int or id<0 or id in entries or type(key) is not int or not isinstance(name,str) or len(name)>2048 or type(rarity) is not int or type(portrait) is not int:return None
-    entries[id]={'id':id,'name_key':key,'name':name.strip(),'rarity':rarity,'portrait_group':portrait}
+    card_type=row.get('card_type')
+    if card_type is not None and (type(card_type) is not int or card_type<0):return None
+    image=row.get('image');visible=row.get('visible');show_zero=row.get('show_zero');property_key=row.get('property_key')
+    if property_key is not None and (not isinstance(property_key,str) or len(property_key)>80):return None
+    if image is not None and (not isinstance(image,str) or len(image)>2048):return None
+    if visible is not None and type(visible) is not bool:return None
+    if show_zero is not None and type(show_zero) is not bool:return None
+    entries[id]={'id':id,'card_type':card_type,'name_key':key,'name':name.strip(),'rarity':rarity,'portrait_group':portrait,'image':image,'visible':visible,'show_zero':show_zero,'property_key':property_key}
+    if category=='achievements':
+     award=row.get('award')
+     if not isinstance(award,dict) or type(award.get('weight')) is not int:return None
+     if not isinstance(award.get('metric'),str) or not isinstance(award.get('description'),str) or len(award['description'])>4096:return None
+     entries[id].update(award=award)
    result[category]=entries
   _cache[path]=(signature,result);return result
  except (OSError,ValueError,TypeError,AttributeError):return None
@@ -74,6 +86,17 @@ class NameMap(dict):
 
 def names(category,db=None):
  return NameMap({id:row['name'] for id,row in metadata(category,db).items() if row['name_key']>0 and row['name']},category,db)
+
+def event_resolver(db=None):
+ # TriggerEvent uses Event. Effect source 3 also carries map event IDs.
+ regular=metadata('events',db);maps=metadata('map_events',db)
+ def resolve(identity,source=None):
+  is_map=source==15 or (source==3 and identity not in regular and identity in maps)
+  row=(maps if is_map else regular).get(identity)
+  if row and row['name_key']>0 and row['name']:return row['name']
+  report_missing('map_events' if is_map else 'events',identity,db)
+  return ''
+ return resolve
 
 def hero_names(db=None):
  value=dict(names('monsters',db));value.update(names('characters',db));return NameMap(value,'heroes',db)

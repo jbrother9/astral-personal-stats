@@ -9,13 +9,46 @@ namespace AstralPersonalMod {
   public sealed class Node {public int node_id{get;set;}public int land_type{get;set;}}
   public sealed class Status {public int index{get;set;}public int land_type{get;set;}public bool active{get;set;}}
   public sealed class Group {public int group_id{get;set;}public List<int> nodes{get;set;}public List<Status> statuses{get;set;}}
-  public sealed class Layout {public int map_id{get;set;}public int map_data_id{get;set;}public List<Node> base_nodes{get;set;}public List<Group> groups{get;set;}}
-  public sealed class Cache {public int schema{get;set;}public string source{get;set;}public bool complete{get;set;}public List<Layout> layouts{get;set;}}
+  public sealed class Layout {public string bundled_version{get;set;}public int map_id{get;set;}public int map_data_id{get;set;}public List<Node> base_nodes{get;set;}public List<Group> groups{get;set;}}
+  public sealed class Cache {public string game_version{get;set;}public int schema{get;set;}public string source{get;set;}public bool complete{get;set;}public List<Layout> layouts{get;set;}}
+  bool initialized;
+  internal static void InitializeLayouts(string seedPath,string version){
+   string path=Path.Combine(Plugin.Instance.DataDir,"plugin-land-layouts.json");
+   var cache=new Cache{schema=1,source="live_scene_land_groups",complete=true,layouts=new List<Layout>()};
+   if(File.Exists(path)){
+    if(new FileInfo(path).Length>4194304)return;
+    try{
+     var old=JsonSerializer.Deserialize<Cache>(File.ReadAllText(path));
+     if(old?.schema==1&&old.source==cache.source&&old.complete&&old.layouts!=null&&old.layouts.Count<=128)cache.layouts=old.layouts;
+    }catch(JsonException){}
+   }
+   bool changed=cache.layouts.RemoveAll(x=>x==null||(!string.IsNullOrEmpty(x.bundled_version)&&x.bundled_version!=version))>0;
+   if(File.Exists(seedPath)&&new FileInfo(seedPath).Length<=4194304){
+    var seed=JsonSerializer.Deserialize<Cache>(File.ReadAllText(seedPath));
+    if(seed?.schema==1&&seed.source=="bundled_scene_land_groups"&&seed.complete&&seed.game_version==version&&seed.layouts!=null){
+     foreach(var layout in seed.layouts){
+      if(layout==null||layout.map_id<=0||layout.map_data_id<0||layout.base_nodes==null||layout.base_nodes.Count==0||layout.groups==null||cache.layouts.Count>=128)continue;
+      if(cache.layouts.Exists(x=>x.map_id==layout.map_id&&x.map_data_id==layout.map_data_id))continue;
+      layout.bundled_version=version;cache.layouts.Add(layout);changed=true;
+     }
+    }
+   }
+   if(!changed)return;
+   File.WriteAllText(path+".part",JsonSerializer.Serialize(cache));File.Move(path+".part",path,true);
+   RuntimeDiagnostics.Event("land_layout_seed","layouts="+cache.layouts.Count);
+  }
   float next;string roomStamp,completed;int attempts;
-  internal void Invalidate(){next=0;roomStamp=completed=null;attempts=0;}
+  internal void Invalidate(){initialized=false;next=0;roomStamp=completed=null;attempts=0;}
   void Waiting(string stage,string detail=""){if(attempts==1||attempts==8)RuntimeDiagnostics.Event("land_layout_wait","stage="+stage+" attempt="+attempts+(detail.Length>0?" "+detail:""));}
   internal void Update(){
    float now=Time.realtimeSinceStartup;if(now<next||ProfileStatsUI.AccountId<=0)return;next=now+3;
+   if(!initialized){
+    try{
+     string dir=Path.GetDirectoryName(typeof(RuntimeLandLayouts).Assembly.Location);
+     if(!string.IsNullOrEmpty(dir))InitializeLayouts(Path.Combine(dir,"metadata","land-group-layouts.json"),Application.version);
+     initialized=true;
+    }catch(Exception ex){RuntimeDiagnostics.Error("catalog.land_seed",ex);}
+   }
    string stage="room";try{
     var manager=NativeUI.Static("GameLogic.GameLogicManager","inst");var roomLogic=NativeUI.Get(manager,"room");var localRoom=NativeUI.Get(NativeUI.Get(roomLogic,"roomController"),"localRoom");
     if(localRoom==null||NativeUI.Long(localRoom,"State")!=25)return;
@@ -25,7 +58,12 @@ namespace AstralPersonalMod {
     int map=(int)NativeUI.Long(room,"MapId"),data=(int)NativeUI.Long(room,"MapDataId");
     string stamp=NativeUI.Long(room,"Id")+"/"+NativeUI.Long(room,"StartTime")+"/"+map+"/"+data;
     if(stamp==completed)return;if(stamp!=roomStamp){roomStamp=stamp;attempts=0;}if(++attempts>8)return;
-    if(map<=0||data<0||NativeUI.Long(room,"Id")<=0||NativeUI.Long(localRoom,"Id")!=NativeUI.Long(room,"Id")||NativeUI.Long(localRoom,"MapId")!=map||NativeUI.Long(localRoom,"StartTime")!=NativeUI.Long(room,"StartTime")){Waiting("room_identity");return;}
+    // The room wrapper can lag the board snapshot. The board must still match
+    // the serialized room's complete node set and every base type below.
+    long localMap=NativeUI.Long(localRoom,"MapId");
+    if(map<=0||data<0||(localMap!=0&&localMap!=map)){
+     Waiting("room_identity","map="+map+" local_map="+localMap+" map_data="+data);return;
+    }
     stage="land_manager";
     // LandManager is a SimpleSingletonProvider, not a UnityEngine.Object.
     // This is the same inst reference the game's board/UI code uses.

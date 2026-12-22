@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "source": "runtime_observed_property_bindings",
+  "complete": true,
+  "game_version": "3.3.0",
+  "validation": "exact_game_version_and_buff_definition_fingerprint",
+  "buff_definition_sha256": "9E89F996E18DD08D0EA1248EDE07C5A39C31D3554613E9418936DE2F6AA67BE3",
+  "source_catalog_sha256": "9F8FBF76CAD4687CE15FD8F0206FFA0492956AC17567A9E33E161FCCB4D357AE",
+  "observed_at_utc": "2026-12-11T07:29:35.019650+00:00",
+  "bindings": [
+    {
+      "id": 10004,
+      "property_key": "CureCount"
+    },
+    {
+      "id": 10005,
+      "property_key": "SalaryCount"
+    },
+    {
+      "id": 10006,
+      "property_key": "MarkCount"
+    },
+    {
+      "id": 10008,
+      "property_key": "CounterCount"
+    },
+    {
+      "id": 10009,
+      "property_key": "ModifyNum"
+    },
+    {
+      "id": 10012,
+      "property_key": "UniqueNum"
+    },
+    {
+      "id": 10013,
+      "property_key": "CrimeNum"
+    },
+    {
+      "id": 10014,
+      "property_key": "EnergyNum"
+    }
+  ]
+}

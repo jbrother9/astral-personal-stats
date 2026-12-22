@@ -30,6 +30,7 @@ class Store:
    target=self.root/'replays'/rid;tmp=target.with_suffix('.part');tmp.write_bytes(data);tmp.replace(target)
   personal.index(self.db,data,summary,self.owner_id,managed=True)
   with self.db:
+   if keep:self.db.execute('UPDATE personal_cache SET acquired_at=? WHERE replay_id=? AND managed=1',(time.time(),rid))
    self.db.execute('INSERT OR IGNORE INTO matches VALUES (?,?,?,?,?)',(rid,summary['finish_time'],summary['map_type'],text,time.time()))
    self.db.execute("UPDATE jobs SET status='complete',error=NULL WHERE replay_id=?",(rid,))
  def status(self):return {'matches':self.db.execute('SELECT COUNT(*) FROM matches').fetchone()[0],'jobs':dict(self.db.execute('SELECT status,COUNT(*) FROM jobs GROUP BY status')),'data_directory':str(self.root.resolve())}

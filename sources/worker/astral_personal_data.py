@@ -29,6 +29,7 @@ def init(db):
  CREATE TABLE IF NOT EXISTS personal_game_totals(replay_id TEXT NOT NULL,owner_id INTEGER NOT NULL,metrics TEXT NOT NULL,PRIMARY KEY(replay_id,owner_id));
  CREATE TABLE IF NOT EXISTS personal_cache(replay_id TEXT PRIMARY KEY,managed INTEGER NOT NULL DEFAULT 0,pinned INTEGER NOT NULL DEFAULT 0,acquired_at REAL NOT NULL);
  CREATE TABLE IF NOT EXISTS personal_match_insights(replay_id TEXT NOT NULL,owner_id INTEGER NOT NULL,version INTEGER NOT NULL,summary TEXT NOT NULL,PRIMARY KEY(replay_id,owner_id));
+ CREATE TABLE IF NOT EXISTS personal_replay_views(replay_id TEXT NOT NULL,owner_id INTEGER NOT NULL,version INTEGER NOT NULL,summary TEXT NOT NULL,PRIMARY KEY(replay_id,owner_id));
  CREATE TABLE IF NOT EXISTS personal_appearances(replay_id TEXT NOT NULL,owner_id INTEGER NOT NULL,participants TEXT NOT NULL,PRIMARY KEY(replay_id,owner_id));
  CREATE TABLE IF NOT EXISTS personal_card_stats(replay_id TEXT NOT NULL,owner_id INTEGER NOT NULL,version INTEGER NOT NULL,summary TEXT NOT NULL,PRIMARY KEY(replay_id,owner_id));
  CREATE INDEX IF NOT EXISTS personal_matches_owner_mode ON personal_matches(owner_id,map_type);
@@ -174,7 +175,7 @@ def kill_gold_rewards(data,players):
  while pos<len(data):
   op,n=struct.unpack_from('>HI',data,pos);pos+=6;raw=data[pos:pos+n];pos+=n;frame+=1
   for key,group in list(pending.items()):
-   if frame-group['deaths'][0]['frame']>64:pending.pop(key,None)
+   if frame-group['deaths'][0]['frame']>64 or frame>group.get('deadline',frame):pending.pop(key,None)
   if op in (1003,1113,1018):
    fields=replay.protobuf(raw)
    if op in (1003,1113):pending.clear()
@@ -183,7 +184,10 @@ def kill_gold_rewards(data,players):
     person=replay.protobuf(b);hero=replay.protobuf(replay.first(person,10,b''));wallets[replay.first(person,1)]=signed32(replay.first(hero,7))
   elif op==1115:
    f=replay.protobuf(raw);victim,killer=replay.first(f,1),replay.first(f,3)
-   if victim in players:clear_actor(victim)
+   if victim in players:
+    # A queued drop can arrive just after the killer is knocked out.
+    for key,group in pending.items():
+     if key[0]==victim:group['deadline']=min(frame+8,group.get('deadline',frame+8))
    elif killer in players and wallets.get(victim,0)>0:
     key=(killer,wallets[victim]);group=pending.setdefault(key,{'deaths':[],'credited':0})
     group['deaths'].append({'frame':frame,'victim_id':victim,'hero_id':replay.first(f,2)})
@@ -195,28 +199,36 @@ def kill_gold_rewards(data,players):
    actor=replay.first(replay.protobuf(raw),1)
    if actor in players:clear_actor(actor)
   elif op==1040:
-   f=replay.protobuf(raw);cause=replay.protobuf(replay.first(f,2,b''));changes=[];level_players=set()
+   f=replay.protobuf(raw);cause=replay.protobuf(replay.first(f,2,b''));changes=[];level_players=set();opening={};closing={}
    for b in f.get(4,[]):
     effect=replay.protobuf(b);pid=replay.first(effect,1)
     if 11 in effect:level_players.add(pid)
     if 2 not in effect:continue
     gold=replay.protobuf(replay.first(effect,2,b''));after=signed32(replay.first(gold,4));before=signed32(replay.first(gold,3))
+    opening.setdefault(pid,before);closing[pid]=after
     if pid not in players:wallets[pid]=after
     if after!=before:changes.append((pid,after-before))
    # A skill/card/buff origin is independent evidence for that effect, not
    # the source-less NPC wallet payout. No individual skill IDs are required.
    if replay.first(cause,1) or replay.first(cause,3):continue
    debited={pid for pid,delta in changes if delta<0}
-   for pid in level_players-debited:clear_actor(pid)
+   # Star cost/reward packets can precede the credit that funded them.
+   for pid in level_players:
+    if pid not in debited:clear_actor(pid);continue
+    if not any(actor==pid and delta>0 for actor,delta in changes):continue
+    for key,group in pending.items():
+     if key[0]==pid:
+      group['star_balance']=opening[pid]
+      group['deadline']=min(frame+8,group.get('deadline',frame+8))
+   changes=[(pid,delta) for pid,delta in changes if pid not in level_players]
    if sum(delta>0 for _,delta in changes)>1:
     for pid,delta in changes:
      if delta>0:clear_actor(pid)
     continue
    for pid,amount in changes:
     if pid not in players or amount<=0:continue
-    if pid in level_players:clear_actor(pid);continue
     key=(pid,amount);group=pending.get(key)
-    if group is None:
+    if group is None or group.get('star_balance',closing[pid])!=closing[pid]:
      clear_actor(pid);continue
     deaths=group['deaths'];heroes=sorted({v['hero_id'] for v in deaths})
     reward={'killer':pid,'amount':amount,'frame':min(v['frame'] for v in deaths),'hero_id':heroes[0] if len(heroes)==1 else 0,'hero_ids':heroes,'victim_id':deaths[0]['victim_id'] if len(deaths)==1 else None,'victim_ids':[v['victim_id'] for v in deaths],'ambiguous_individual':len(deaths)>1}
@@ -314,8 +326,9 @@ def land_effect_sources(data,layouts=None):
  # Resolve node types against the exact base layout and reported group states.
  # Unknown group membership/state must not silently reuse a stale base type.
  if layouts is None:layouts=game_catalog.land_layouts()
- lands={};states={};groups=None;result={};pos=frame=0;map_id=None;uncertain=False
+ lands={};converted={};states={};groups=None;result={};pos=frame=0;map_id=None;uncertain=False
  def resolve(node):
+  if node in converted:return converted[node]
   kind=lands.get(node)
   if groups is None:return kind if not uncertain else None
   if any(group not in groups for group in states):return None
@@ -329,21 +342,28 @@ def land_effect_sources(data,layouts=None):
  while pos<len(data):
   op,n=struct.unpack_from('>HI',data,pos);pos+=6;raw=data[pos:pos+n];pos+=n;frame+=1
   if op in (1003,1113):
-   room=replay.protobuf(replay.first(replay.protobuf(raw),1 if op==1003 else 2,b''));lands={};states={};map_id=replay.first(room,5);data_id=replay.first(room,15);uncertain=bool(room.get(61));groups=None
+   room=replay.protobuf(replay.first(replay.protobuf(raw),1 if op==1003 else 2,b''));lands={};converted={};states={};map_id=replay.first(room,5);data_id=replay.first(room,15);uncertain=bool(room.get(61));groups=None
    for body in room.get(12,[]):
     pair=replay.protobuf(body);land=replay.protobuf(replay.first(pair,2,b''));node=replay.first(pair,1)
     if replay.first(land,1)==node:lands[node]=replay.first(land,2)
    for body in room.get(61,[]):
     pair=replay.protobuf(body);states[replay.first(pair,1)]=replay.first(pair,2)
+   for body in room.get(90,[]):
+    pair=replay.protobuf(body);node=replay.first(pair,1);kind=replay.first(pair,2)
+    if node in lands and type(kind) is int and kind>0:converted[node]=kind
    matches=[v for v in layouts if v['map_id']==map_id and v['map_data_id']==data_id and {n['node_id']:n['land_type'] for n in v['base_nodes']}==lands]
    if len(matches)==1:groups={v['group_id']:v for v in matches[0]['groups']}
   elif op==1084:
    f=replay.protobuf(raw)
    if replay.first(f,1)==map_id:states[replay.first(f,2)]=replay.first(f,4);uncertain=True
   elif op==1040:
-   cause=replay.protobuf(replay.first(replay.protobuf(raw),2,b''))
-   if replay.first(cause,1)!=9:continue
-   node=replay.first(cause,3);result[frame]={'node_id':node,'land_type':resolve(node)}
+   f=replay.protobuf(raw);cause=replay.protobuf(replay.first(f,2,b''))
+   if replay.first(cause,1)==9:
+    node=replay.first(cause,3);result[frame]={'node_id':node,'land_type':resolve(node)}
+   for body in f.get(4,[]):
+    for raw_land in replay.protobuf(body).get(33,[]):
+     change=replay.protobuf(raw_land);node=replay.first(change,1);kind=replay.first(change,3)
+     if node in lands and type(kind) is int and kind>0:converted[node]=kind
  return result
 
 
@@ -445,17 +465,19 @@ def hp_maximum_sources(data):
 def death_effect_sources(data,buff_refs,land_refs,hp_refs):
  # A source-less ReplayDie can precede the forced HP loss. Match only a
  # nearby lethal effect, or a same-message ModifyNum expiry + full HP loss.
- result={};lethal={};waiting={};pos=frame=0
+ result={};lethal={};waiting={};played={};pos=frame=0
  while pos<len(data):
   op,n=struct.unpack_from('>HI',data,pos);pos+=6;raw=data[pos:pos+n];pos+=n;frame+=1;f=replay.protobuf(raw)
-  if op in (1003,1113,1015):lethal.clear();waiting.clear()
-  elif op==5056:lethal.pop(replay.first(f,1),None);waiting.pop(replay.first(f,1),None)
+  if op in (1003,1113,1015):lethal.clear();waiting.clear();played.clear()
+  elif op==5056:
+   actor=replay.first(f,1);lethal.pop(actor,None);waiting.pop(actor,None)
+   played[actor]=(frame,replay.first(f,2))
   elif op==1115:
    pid=replay.first(f,1);killer=replay.first(f,3);hit=lethal.pop(pid,None)
    if not killer:
-    if hit and frame-hit['hp_frame']<=5 and not hit['source'] and hit['cause_type']:
+    if hit and frame-hit['hp_frame']<=(10 if hit['cause_type']==3 else 5) and not hit['source'] and hit['cause_type']:
      result[frame]={k:v for k,v in hit.items() if k!='source'}
-    waiting[pid]=frame
+    else:waiting[pid]=frame
   elif op==1040:
    cause=replay.protobuf(replay.first(f,2,b''));effects=[replay.protobuf(v) for v in f.get(4,[])]
    expired=set()
@@ -470,6 +492,9 @@ def death_effect_sources(data,buff_refs,land_refs,hp_refs):
     detail={'hp_frame':frame,'victim_id':pid,'hp_before':before,'hp_after':after,'damage_value':max(0,-signed32(replay.first(hp,2))),'cause_type':replay.first(cause,1),'cause_id':replay.first(cause,3),'damage_type':replay.first(hp,8),'buff':buff_refs.get(frame),'land':land_refs.get(frame),**hp_refs.get((frame,i),{})}
     detail['source']=replay.first(hp,9);lethal[pid]=detail
     death=waiting.pop(pid,None)
+    play,card=played.get(pid,(0,0))
+    if death and frame-death<=12 and card and 0<death-play<=8 and detail['cause_type']==2 and detail['cause_id']==card and not detail['source']:
+     result[death]={k:v for k,v in detail.items() if k!='source'}
     if death and frame-death<=12 and pid in expired and not detail['cause_type'] and not detail['cause_id'] and not detail['source'] and signed32(replay.first(hp,2))<=-before:
      result[death]={**{k:v for k,v in detail.items() if k!='source'},'cause_type':7,'buff':{'definition_id':10009,'source_type':0,'source_id':0},'modifier_expired':True}
  return result
@@ -503,9 +528,21 @@ def terminal_unapplied_gold(data,summary):
      effect=replay.protobuf(b)
      if 2 in effect:changes.append((frame,replay.first(effect,1),None,None))
   elif op==1016:
-   finish_frame=frame;break # Later cleanup effects do not supersede settlement.
+   finish_frame=frame
+   break
  if len(snapshots)!=2 or finish_frame!=snapshots[-1][0]+1:return set()
  (before_frame,before_people),(after_frame,after_people)=snapshots;excluded=set()
+ # Late positive notifications after settlement cannot change a confirmed wallet.
+ while pos<len(data):
+  op,n=struct.unpack_from('>HI',data,pos);pos+=6;raw=data[pos:pos+n];pos+=n;frame+=1
+  if op!=1040:continue
+  for b in replay.protobuf(raw).get(4,[]):
+   effect=replay.protobuf(b);pid=replay.first(effect,1)
+   if 2 not in effect or pid not in after_people:continue
+   gold=replay.protobuf(replay.first(effect,2));before=signed32(replay.first(gold,3));after=signed32(replay.first(gold,4))
+   balance,earned,start=after_people[pid]
+   if before==balance and after>before and summary.get('settlement',{}).get(str(pid),{}).get('gold_acquired')==earned+start:
+    excluded.add((frame,pid,before,after))
  for pid,final in after_people.items():
   initial=before_people.get(pid)
   if initial is None or initial[2]!=final[2] or final[1]<initial[1]:continue
@@ -661,15 +698,16 @@ def analyze(data,summary,owner,transfers=None,kill_rewards=None,purchases=None,b
      v=replay.protobuf(effect[field][0]);delta=signed32(replay.first(v,4))-signed32(replay.first(v,3));star_change=('reward' if delta>0 else 'cost' if field==2 and delta<0 else None) if star_up else None;add(kind,{'purchase_card_ids':purchases.get(frame,{}).get('card_ids') if field==2 and purchases.get(frame,{}).get('player_id')==owner else None,'kill_reward':kill_rewards.get(frame) if field==2 and kill_rewards.get(frame,{}).get('killer')==owner else None,'transfer':transfer_frames.get(frame) if field==2 else None,'star_change':star_change,'before':signed32(replay.first(v,3)),'after':signed32(replay.first(v,4)),'requested_change':signed32(replay.first(v,2)),'source':replay.first(v,9) if field==3 else 0,'damage_type':replay.first(v,8) if field==3 else None,**origin,**(maximum if field==3 else {}),**({'revival':True} if field==3 and revived else {}),**({'cure_healing':cure_refs[(frame,effect_index)]} if field==3 and not star_up and (frame,effect_index) in cure_refs else {})})
    transfer=transfer_frames.get(frame)
    if transfer and transfer['direction']=='sent':add('골드 전달',{'amount':transfer['amount'],'received':transfer.get('received',transfer['amount']),'source':transfer.get('source','shop'),'target':transfer['counterpart']})
- # A repeated definition in one battle is ambiguous; do not assign a bonus by guessing order.
+ # Pair equal-sized bonus multisets; use order is intentionally not represented.
  battle_events={}
  for i,event in enumerate(events):
   if event[6]!='전투 카드':continue
   detail=json.loads(event[7]);key=(detail.get('battle_id'),detail.get('definition_id'));battle_events.setdefault(key,[]).append(i)
  for (battle,definition),indices in battle_events.items():
   values=[v for card,v in battle_bonuses.get(battle,[]) if card==definition]
-  if not battle or not definition or len(indices)!=1 or len(values)!=1:continue
-  i=indices[0];event=list(events[i]);detail=json.loads(event[7]);detail['card_bonus']=values[0];event[7]=json.dumps(detail,ensure_ascii=False);events[i]=tuple(event)
+  if not battle or not definition or len(indices)!=len(values):continue
+  for i,bonus in zip(indices,values):
+   event=list(events[i]);detail=json.loads(event[7]);detail['card_bonus']=bonus;event[7]=json.dumps(detail,ensure_ascii=False);events[i]=tuple(event)
  settlement=summary.get('settlement',{}).get(str(owner))
  if settlement is not None:
   stats['deaths']=settlement['deaths'];add('최종 결과',settlement)
@@ -798,7 +836,7 @@ def ending_rounds(db,owner):
   if observed:result[rid]=max(result.get(rid,0),observed)
  return result
 
-def statistics(db,owner,mode=None,map_id=None,hero_id=None,difficulty=None):
+def statistics(db,owner,mode=None,map_id=None,hero_id=None,difficulty=None,*,rounds=None):
  """Personal-only aggregation. Separate PvE/PvP win rates; unknown results are excluded."""
  where='owner_id=?';params=[owner]
  if mode is not None:where+=' AND map_type=?';params.append(mode)
@@ -820,7 +858,7 @@ def statistics(db,owner,mode=None,map_id=None,hero_id=None,difficulty=None):
   reached=json.loads(raw).get('growth3_round');growth.pop(rid,None)
   if reached is not None:growth[rid]=reached
  metrics_by_id={rid:normalized_totals(json.loads(raw)) for rid,raw in db.execute('SELECT replay_id,metrics FROM personal_game_totals WHERE owner_id=?',(owner,))}
- final_rounds=ending_rounds(db,owner)
+ final_rounds=ending_rounds(db,owner) if rounds is None else rounds
  def movement_damage(items):
   values=[metrics_by_id.get(r[0],{}) for r in items];result={}
   for key in ('movement_distance','damage_dealt','damage_taken','deaths','transferred_gold','max_battle_damage','growth_final'):
@@ -855,7 +893,7 @@ def appearances(db,rid,owner):
  return json.loads(row[0]) if row else []
 
 
-INSIGHTS_VERSION=47
+INSIGHTS_VERSION=56
 
 def has_insights(db,rid,owner):
  row=db.execute('SELECT version FROM personal_match_insights WHERE replay_id=? AND owner_id=?',(rid,owner)).fetchone()
@@ -864,6 +902,170 @@ def has_insights(db,rid,owner):
 def match_insights(db,rid,owner):
  row=db.execute('SELECT summary FROM personal_match_insights WHERE replay_id=? AND owner_id=? AND version>=?',(rid,owner,7)).fetchone()
  return json.loads(row[0]) if row else None
+
+def battle_encounters(data):
+ pending_attack=None
+ # Battle.FightBack explicitly marks a new counter phase with reversed roles.
+ # Keep card instance IDs player-local; distribute equal-sized bonus multisets without chronological claims.
+ states={};buffs={};properties={};owned_chips={};known={};phases={};encounters=[];active=None;previous=None;turn=0;pos=0;frame=0;lethal={}
+ # Protobuf field bindings are separate from buff IDs, which the runtime exports.
+ property_fields={'CureCount':(64,15),'SalaryCount':(65,16),'MarkCount':(66,17),'CounterCount':(73,21),'ModifyNum':(74,22),'UniqueNum':(88,28),'EnergyNum':(90,31),'CrimeNum':(92,32)}
+ def read_buff(raw,previous=None):
+  f=replay.protobuf(raw);map_id=replay.first(f,1)
+  if isinstance(replay.first(f,2),bytes):f=replay.protobuf(replay.first(f,2,b''))
+  uid=replay.first(f,1) or map_id
+  if type(uid) is not int or uid<=0:return None
+  old=(previous or {}).get(uid,{})
+  definition=replay.first(f,2) or old.get('definition_id',0)
+  if type(definition) is not int or definition<=0:return None
+  return {'instance_id':uid,'definition_id':definition,'progress':signed32(replay.first(f,11))}
+ def buff_changes(f):
+  for raw in f.get(4,[]):
+   effect=replay.protobuf(raw)
+   if 6 not in effect:continue
+   change=replay.protobuf(replay.first(effect,6,b''));pid=replay.first(change,1) or replay.first(effect,1);op=replay.first(change,3)
+   container=buffs.setdefault(pid,{})
+   if op==0:
+    replacement={}
+    for raw_buff in change.get(4,[]):
+     item=read_buff(raw_buff)
+     if item:replacement[item['instance_id']]=item
+    buffs[pid]=replacement
+   elif op in (1,2,3) and 2 in change:
+    item=read_buff(replay.first(change,2,b''),container)
+    if item:
+     if op==2:container.pop(item['instance_id'],None)
+     else:container[item['instance_id']]=item
+ def sync_chips(pid,values):
+  current={}
+  for raw in values:
+   entry=replay.protobuf(raw);definition=replay.first(entry,1);count=replay.first(entry,2)
+   if type(definition) is int and definition>0 and type(count) is int and count>0:current[definition]=count
+  owned_chips[pid]=current
+ def person(raw):
+  p=replay.protobuf(raw);pid=replay.first(p,1);h=replay.protobuf(replay.first(p,10,b''))
+  if not pid or not h:return
+  states[pid]={'hero_id':replay.first(h,2),'standing_painting_id':replay.first(h,46),'hp':signed32(replay.first(h,14)),'max_hp':replay.first(h,23),'attack':signed32(replay.first(h,16)),'defense':signed32(replay.first(h,15))}
+  properties[pid]={key:signed32(replay.first(h,field)) for key,(field,_) in property_fields.items()}
+  buffs[pid]={}
+  for raw_buff in h.get(4,[]):
+   item=read_buff(raw_buff)
+   if item:buffs[pid][item['instance_id']]=item
+  sync_chips(pid,h.get(52,[]))
+  hand(pid,h.get(8,[]))
+ def hand(pid,values):
+  for raw in values:
+   c=replay.protobuf(raw);known[(pid,replay.first(c,1))]=replay.first(c,2)
+ def role(raw,old=None):
+  f=replay.protobuf(raw);pid=replay.first(f,1);state=states.get(pid,{})
+  value=old or {'player_id':pid,'hero_id':replay.first(f,13) or state.get('hero_id',0),'standing_painting_id':state.get('standing_painting_id',0),'hp_before':state.get('hp'),'hp_max':state.get('max_hp'),'cards':[],'buffs':[dict(v) for _,v in sorted(buffs.get(pid,{}).items())],'buffs_known':pid in buffs,'properties':dict(properties.get(pid,{})),'chips':[{'definition_id':definition,'count':count} for definition,count in sorted(owned_chips.get(pid,{}).items())],'chips_known':pid in owned_chips}
+  value.update(base_attack=signed32(replay.first(f,21,state.get('attack'))) if replay.first(f,21,state.get('attack')) is not None else None,base_defense=signed32(replay.first(f,22,state.get('defense'))) if replay.first(f,22,state.get('defense')) is not None else None,attack=signed32(replay.first(f,2)),defense=signed32(replay.first(f,3)),hp_after=state.get('hp'),point=replay.first(f,6),cannot_counter=bool(replay.first(f,12)))
+  bonuses=[(replay.first(b,1),signed32(replay.first(b,2))) for raw in f.get(23,[]) for b in [replay.protobuf(raw)]]
+  if bonuses or '_bonuses' not in value:value['_bonuses']=bonuses
+  return value
+ def hp_changes(f):
+  for raw_effect in f.get(4,[]):
+   effect=replay.protobuf(raw_effect)
+   for key,(_,field) in property_fields.items():
+    if field not in effect:continue
+    change=replay.protobuf(replay.first(effect,field,b''));pid=replay.first(change,1) or replay.first(effect,1)
+    properties.setdefault(pid,{})[key]=signed32(replay.first(change,4))
+  buff_changes(f)
+  for raw in f.get(4,[]):
+   effect=replay.protobuf(raw)
+   if 3 not in effect:continue
+   hp=replay.protobuf(replay.first(effect,3,b''));pid=replay.first(hp,1) or replay.first(effect,1)
+   state=states.setdefault(pid,{})
+   before=signed32(replay.first(hp,3));after=signed32(replay.first(hp,4));state['hp']=after;state['max_hp']=replay.first(hp,7,None)
+   lethal.pop(pid,None)
+   cause=replay.protobuf(replay.first(f,2,b''));phase=phases.get(replay.first(cause,3)) if replay.first(cause,1)==12 else None
+   if phase and replay.first(hp,8)==7 and replay.first(hp,9)==phase['attacker']['player_id'] and pid==phase['defender']['player_id']:
+    change=signed32(replay.first(hp,2));hit={'damage':-change if change<0 else max(0,before-after),'hp_loss':max(0,before)-max(0,after),'before':before,'after':after}
+    phase['hits'].append(hit)
+    if before>0 and after<=0:lethal[pid]=(phase,frame)
+
+ while pos<len(data):
+  op,size=struct.unpack_from('>HI',data,pos);pos+=6;raw=data[pos:pos+size];pos+=size;frame+=1
+  if op not in (1003,1113,1018,1015,1109,1007,5036,5038,5040,1040,1096,1115,5212,1112):continue
+  f=replay.protobuf(raw)
+  if op in (1003,1113):
+   room=replay.protobuf(replay.first(f,1 if op==1003 else 2,b''));turn=replay.first(room,14,turn)
+   for raw_person in room.get(9,[])+room.get(10,[]):person(raw_person)
+  elif op==1018:
+   for raw_person in f.get(1,[]):person(raw_person)
+  elif op==1015:turn=replay.first(f,1)
+  elif op==1109:hand(replay.first(f,2),f.get(1,[]))
+  elif op==1112:sync_chips(replay.first(f,1),f.get(52,[]))
+  elif op==5212 and not replay.first(f,3):
+   pid=replay.first(f,1);definition=replay.first(f,2)
+   if definition>0:
+    current=owned_chips.setdefault(pid,{})
+    current[definition]=current.get(definition,0)+1
+  elif op==1040:
+   hp_changes(f)
+   if pending_attack:
+    card,pid,before,after=pending_attack
+    cause=replay.protobuf(replay.first(f,2,b''))
+    for effect_raw in f.get(4,[]):
+     effect=replay.protobuf(effect_raw)
+     if 4 not in effect:continue
+     change=replay.protobuf(replay.first(effect,4))
+     if (replay.first(change,1) or replay.first(effect,1))!=pid:continue
+     # Only accept a single attack update explicitly sourced to this card.
+     if after is not None or replay.first(cause,1)!=2 or replay.first(cause,3)!=card['definition_id'] or replay.first(f,1)!=pid:
+      pending_attack=None;break
+     after=signed32(replay.first(change,5));pending_attack=(card,pid,before,after)
+  elif op==1096:
+   for _,_,nested in move_skill_attributes(raw):hp_changes(nested)
+  elif op==1007:
+   b=replay.protobuf(replay.first(f,1,b''));bid=replay.first(b,1)
+   if pending_attack and active and active['battle_id']==bid:
+    card,pid,before,after=pending_attack
+    snapshot=replay.protobuf(replay.first(b,2,b''))
+    if before is not None and after is not None and replay.first(snapshot,1)==pid and 21 in snapshot and signed32(replay.first(snapshot,21))==after:
+     card['attack_effect']=after-before
+   pending_attack=None
+   if not bid:active=None;continue
+   if bid not in phases:
+    a=role(replay.first(b,2,b''));d=role(replay.first(b,3,b''));counter=bool(replay.first(b,8))
+    active={'battle_id':bid,'round':turn,'counter':counter,'attacker':a,'defender':d,'ended':False,'attack_rolled':False,'hits':[],'defeated':False}
+    linked=counter and previous and previous['ended'] and not previous['counter'] and previous['round']==turn and previous['attacker']['player_id']==d['player_id'] and previous['defender']['player_id']==a['player_id']
+    if linked:previous['_encounter']['phases'].append(active)
+    else:encounters.append({'round':turn,'phases':[active]})
+    active['_encounter']=previous['_encounter'] if linked else encounters[-1];phases[bid]=active;previous=active
+   else:active=phases[bid]
+   active['attacker']=role(replay.first(b,2,b''),active['attacker']);active['defender']=role(replay.first(b,3,b''),active['defender']);active['ended']|=bool(replay.first(b,5))
+  elif op==1115:
+   pid=replay.first(f,1);hit=lethal.pop(pid,None)
+   if hit and frame-hit[1]<=5 and replay.first(f,3)==hit[0]['attacker']['player_id']:hit[0]['defeated']=True
+  elif active and op in (5038,5040):
+   pending_attack=None
+   key='attacker' if op==5038 else 'defender';side=active[key]
+   if replay.first(f,1)==side['player_id']:
+    side['dice_face']=replay.first(f,2);side['dodge']=bool(replay.first(f,3)) if op==5040 else False
+    if op==5038:active['attack_rolled']=True
+  elif active and op==5036:
+   pending_attack=None
+   if not replay.first(f,2) or replay.first(f,3):continue
+   pid=replay.first(f,1);side=next((active[k] for k in ('attacker','defender') if active[k]['player_id']==pid),None)
+   if side is not None:
+    card={'definition_id':known.get((pid,replay.first(f,2)),0),'bonus':None}
+    side['cards'].append(card)
+    if side is active['attacker'] and card['definition_id']:pending_attack=(card,pid,side.get('base_attack'),None)
+ for encounter in encounters:
+  for phase in encounter['phases']:
+   phase.pop('_encounter',None)
+   for key in ('attacker','defender'):
+    side=phase[key];counts={}
+    for c in side['cards']:counts[c['definition_id']]=counts.get(c['definition_id'],0)+1
+    bonuses=side.pop('_bonuses',[])
+    offsets={}
+    for c in side['cards']:
+     definition=c['definition_id'];values=[v for card,v in bonuses if card==definition]
+     if definition and counts[definition]==len(values):
+      offset=offsets.get(definition,0);c['bonus']=values[offset];offsets[definition]=offset+1
+    side['dice_applied']=side['point'] if side.get('dice_face') is not None else None
+ return encounters
 
 def save_insights(db,data,summary,owner):
  if owner not in [p['player_id'] for p in summary['participants']]:raise ValueError('Own player not in replay')
@@ -891,6 +1093,7 @@ def save_insights(db,data,summary,owner):
  participants=[];transfers=gold_transfers(data,{p['player_id'] for p in summary['participants']});kill_rewards=kill_gold_rewards(data,{p['player_id'] for p in summary['participants']});purchases=purchase_gold_cards(data,{p['player_id'] for p in summary['participants']});buff_refs=buff_effect_sources(data);land_refs=land_effect_sources(data,game_catalog.land_layouts(db));hp_refs=hp_maximum_sources(data)
  unapplied_gold=terminal_unapplied_gold(data,summary);death_refs=death_effect_sources(data,buff_refs,land_refs,hp_refs);shared_chips=chips.shared_grant_frames(data)
  shops=shop_visits(data,{p['player_id'] for p in summary['participants']},transfers)
+ battles=battle_encounters(data)
  for p in summary['participants']:
   record,events=analyze(data,summary,p['player_id'],transfers,kill_rewards,purchases,buff_refs,land_refs,hp_refs,unapplied_gold,death_refs)
   timeline=[]
@@ -904,20 +1107,29 @@ def save_insights(db,data,summary,owner):
    timeline.append({'round':event[4] or None,'kind':event[6],'detail':detail,'entity':entity,'entity_id':source,'transfer_party':{'id':(detail.get('transfer') or {}).get('counterpart',0),'entity':entities.get((detail.get('transfer') or {}).get('counterpart'))},'targets':[{'id':target,'entity':entities.get(target) if target not in ambiguous else None} for target in detail.get('targets',[])],'opponent':{'id':detail.get('opponent_id',0),'entity':entities.get(detail.get('opponent_id')) if detail.get('opponent_id') not in ambiguous else None}})
   totals=summarize_events(record,events)
   totals['shop_visits']=len(shops[p['player_id']])
-  participants.append({'player_id':p['player_id'],'timeline':timeline,'totals':totals,'shops':shops[p['player_id']],'cards':cards.analyze(data,p['player_id']),'chips':chips.analyze(data,p['player_id'],shared_chips),'dice':dice.analyze(data,p['player_id'])})
- value={'participants':participants,'killers':[{'kind':kind,'hero_id':hero,'count':count} for (kind,hero),count in sorted(counter.items())],'unknown_deaths':unknown,'deaths':len(deaths)}
+  participants.append({'player_id':p['player_id'],'timeline':timeline,'totals':totals,'battles':[b for b in battles if any(phase[k]['player_id']==p['player_id'] for phase in b['phases'] for k in ('attacker','defender'))],'shops':shops[p['player_id']],'cards':cards.analyze(data,p['player_id']),'chips':chips.analyze(data,p['player_id'],shared_chips),'dice':dice.analyze(data,p['player_id'])})
+ import astral_replay_view
+ db.execute('INSERT OR REPLACE INTO personal_replay_views VALUES (?,?,?,?)',(summary['replay_id'],owner,astral_replay_view.VERSION,json.dumps(astral_replay_view.build(data,summary,unapplied_gold),ensure_ascii=False)))
+ value={'result_scores':summary.get('result_scores') or replay.result_from_file(data,summary['replay_id']),'participants':participants,'killers':[{'kind':kind,'hero_id':hero,'count':count} for (kind,hero),count in sorted(counter.items())],'unknown_deaths':unknown,'deaths':len(deaths)}
  db.execute('INSERT OR REPLACE INTO personal_match_insights VALUES (?,?,?,?)',(summary['replay_id'],owner,INSIGHTS_VERSION,json.dumps(value,ensure_ascii=False)))
 
-def killer_statistics(db,owner,mode=None,map_id=None,hero_id=None,difficulty=None):
+def aggregate_insights(db,where,params,facts=None):
+ if facts is not None:
+  return [facts.get(rid,(None,None)) for rid, in db.execute('SELECT m.replay_id FROM personal_matches m WHERE '+where,params)]
+ rows=db.execute('SELECT i.version,i.summary FROM personal_matches m LEFT JOIN personal_match_insights i ON m.replay_id=i.replay_id AND m.owner_id=i.owner_id WHERE '+where,params)
+ return rows.fetchall()
+
+def killer_statistics(db,owner,mode=None,map_id=None,hero_id=None,difficulty=None,*,facts=None):
  import collections
  where='m.owner_id=?';params=[owner]
  for column,value in (('map_type',mode),('map_id',map_id),('hero_id',hero_id)):
   if value is not None:where+=' AND m.'+column+'=?';params.append(value)
  extra,args=difficulty_clause('m',difficulty);where+=extra;params+=args
- rows=db.execute('SELECT i.version,i.summary FROM personal_matches m LEFT JOIN personal_match_insights i ON m.replay_id=i.replay_id AND m.owner_id=i.owner_id WHERE '+where,params).fetchall()
+ rows=aggregate_insights(db,where,params,facts)
  counts=collections.Counter();analyzed=unknown=deaths=0
- for version,raw in rows:
+ for version,value in rows:
   if version is None or version<7:continue
-  value=json.loads(raw);analyzed+=1;unknown+=value['unknown_deaths'];deaths+=value['deaths']
+  if facts is None:value=json.loads(value)
+  analyzed+=1;unknown+=value['unknown_deaths'];deaths+=value['deaths']
   for p in value['killers']:counts[(p['kind'],p['hero_id'])]+=p['count']
  return {'analyzed':analyzed,'total':len(rows),'unknown':unknown,'deaths':deaths,'items':[{'kind':kind,'hero_id':hero,'count':count} for (kind,hero),count in sorted(counts.items(),key=lambda p:(-p[1],p[0]))[:3]]}

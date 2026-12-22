@@ -11,18 +11,31 @@ def consume_retry(store,state):
  path=store.root/'plugin-retry-request.json'
  if not path.exists():return
  try:
-  if path.stat().st_size>4096:return
+  if path.stat().st_size>2097152:return
   obj=json.loads(path.read_text(encoding='utf-8-sig'))
+  if not isinstance(obj,dict):return
   owner=state.get('owner_id') if state and state.get('owner_verified') is True else None
   if not owner or obj.get('schema')!=1 or type(obj.get('owner_id')) is not int or obj['owner_id']!=owner:return
   if type(obj.get('requested_at')) is not int or not -5<=time.time()-obj['requested_at']<=120:return
+  action=obj.get('action','retry')
+  if action in ('retry_all','exclude_all'):
+   ids=obj.get('replay_ids')
+   if not isinstance(ids,list) or not ids or not all(isinstance(x,str) and x.isascii() and x.isdigit() and len(x)<=20 for x in ids):return
+   # Limit to the displayed snapshot, rechecking eligibility after any in-flight job.
+   params=[(owner,rid) for rid in dict.fromkeys(ids)]
+   eligible=" WHERE owner_id=? AND replay_id=? AND (status='failed' OR (status='pending' AND error IS NOT NULL))"
+   with store.db:
+    if action=='exclude_all':
+     store.db.executemany("UPDATE plugin_requests SET status='excluded',next_try=0"+eligible,params)
+    else:
+     store.db.executemany("UPDATE plugin_requests SET status='pending',attempts=0,next_try=0"+eligible,params)
+   return
   rid=obj.get('replay_id')
   if not isinstance(rid,str) or not rid.isdigit() or len(rid)>20:return
-  action=obj.get('action','retry')
   if action not in ('retry','exclude'):return
   with store.db:
    if action=='exclude':
-    store.db.execute("UPDATE plugin_requests SET status='excluded',next_try=0 WHERE owner_id=? AND replay_id=? AND status='failed'",(owner,rid))
+    store.db.execute("UPDATE plugin_requests SET status='excluded',next_try=0 WHERE owner_id=? AND replay_id=? AND status IN ('failed','pending')",(owner,rid))
    else:
     store.db.execute("UPDATE plugin_requests SET status='pending',attempts=0,next_try=0 WHERE owner_id=? AND replay_id=? AND status='failed'",(owner,rid))
  except (OSError,ValueError,TypeError):pass
@@ -48,9 +61,11 @@ def publish(store,state,phase=None,replay_id=None,job_owner=None,progress=None):
  elif indexed:label='수집 완료';kind='ready'
  else:label='새 경기 수집 대기';kind='waiting'
  value={'schema':1,'owner_id':owner,'heartbeat':int(time.time()),'kind':kind,'label':label,'pending':pending,'failed':failed,'indexed':indexed}
- value['failures']=[{'replay_id':rid,'date':datetime.datetime.fromtimestamp(start).strftime('%Y-%m-%d %H:%M'), 'reason':failure_reason(error),'pending':status=='pending'} for rid,start,error,status in store.db.execute("SELECT replay_id,start_time,error,status FROM plugin_requests WHERE owner_id=? AND (status='failed' OR (status='pending' AND error IS NOT NULL)) ORDER BY start_time DESC",(owner,))]
+ value['failures']=[{'replay_id':rid,'date':datetime.datetime.fromtimestamp(start).strftime('%Y-%m-%d %H:%M'), 'reason':failure_reason(error),'pending':status=='pending','processing':status=='pending' and rid==replay_id and phase in ('downloading','analyzing')} for rid,start,error,status in store.db.execute("SELECT replay_id,start_time,error,status FROM plugin_requests WHERE owner_id=? AND (status='failed' OR (status='pending' AND error IS NOT NULL)) ORDER BY start_time DESC",(owner,))]
  if progress is not None:
   done,total=progress
+  value['progress_done']=done
+  value['progress_total']=total
   value['label']+=f' · {done}/{total}경기 처리'
  if replay_id is not None:value['replay_id']=replay_id
  target=store.root/'plugin-collection-status.json';tmp=target.with_suffix('.part');tmp.write_text(json.dumps(value,ensure_ascii=False),encoding='utf8');tmp.replace(target);return True
